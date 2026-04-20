@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>JARVIS Hand Tracking</title>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: #000;
+            overflow: hidden;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            color: #fff;
+            touch-action: none;
+        }
+
+        .video-container {
+            position: absolute;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        .input_video {
+            position: absolute;
+            width: 100%; height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            filter: brightness(0.55) contrast(1.05);
+            z-index: 0;
+        }
+
+        #mainCanvas {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            transform: scaleX(-1);
+            z-index: 5;
+            pointer-events: none;
+        }
+
+        /* HUD */
+        #hud {
+            position: absolute;
+            top: 12px; left: 12px;
+            z-index: 10;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            pointer-events: none;
+        }
+
+        .panel {
+            background: rgba(0, 180, 220, 0.08);
+            border: 1px solid rgba(0, 200, 255, 0.25);
+            border-radius: 10px;
+            padding: 10px 14px;
+        }
+
+        .stat {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.78rem;
+            color: rgba(255,255,255,0.7);
+            min-width: 160px;
+            margin-bottom: 5px;
+        }
+        .stat:last-child { margin-bottom: 0; }
+        .stat .val { font-weight: bold; color: #00cfff; }
+
+        /* Start Overlay */
+        #startOverlay {
+            position: absolute;
+            inset: 0;
+            background: rgba(0,0,0,0.92);
+            z-index: 100;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            gap: 16px;
+            text-align: center;
+            padding: 20px;
+        }
+
+        #startOverlay h1 {
+            font-size: clamp(1.4rem, 6vw, 2.2rem);
+            font-weight: 200;
+            letter-spacing: 6px;
+            color: #00cfff;
+            text-shadow: 0 0 18px rgba(0,207,255,0.6);
+        }
+
+        #startOverlay p {
+            color: rgba(255,255,255,0.5);
+            font-size: 0.85rem;
+            max-width: 300px;
+        }
+
+        .start-btn {
+            padding: 14px 36px;
+            font-size: 1rem;
+            background: transparent;
+            border: 1.5px solid #00cfff;
+            color: #00cfff;
+            border-radius: 30px;
+            cursor: pointer;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 3px;
+            transition: background 0.2s, box-shadow 0.2s;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .start-btn:active { background: rgba(0,207,255,0.12); }
+
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+
+<div id="startOverlay">
+    <h1>JARVIS</h1>
+    <p>Allow camera access and tap to begin</p>
+    <button class="start-btn" id="startBtn">Activate</button>
+</div>
+
+<div class="video-container">
+    <video class="input_video" autoplay playsinline muted></video>
+    <canvas id="mainCanvas"></canvas>
+</div>
+
+<div id="hud" class="hidden">
+    <div class="panel">
+        <div class="stat">Hands <span class="val" id="ui-hands">0</span></div>
+        <div class="stat">FPS <span class="val" id="ui-fps">0</span></div>
+    </div>
+    <div class="panel">
+        <div class="stat">Gesture <span class="val" id="ui-gesture">—</span></div>
+    </div>
+</div>
+
+<script>
+/* ── CONFIG ─────────────────────────────────────────── */
+// Jarvis color palette (teal/cyan - formerly "Ocean" renamed)
+const JARVIS_COLOR   = '#00cfff';
+const JARVIS_DIM     = 'rgba(0, 180, 220, 0.55)';
+const JARVIS_JOINT   = 'rgba(0, 207, 255, 0.85)';
+const JARVIS_TIP     = '#ffffff';
+const JARVIS_LINE_W  = 1.8;   // thin, clean lines — no bloom
+const JOINT_RADIUS   = 3.5;
+const TIP_RADIUS     = 5;
+
+// MediaPipe HAND_CONNECTIONS (21 landmarks, standard wrist→finger pairs)
+const HAND_CONNECTIONS = [
+    [0,1],[1,2],[2,3],[3,4],
+    [0,5],[5,6],[6,7],[7,8],
+    [5,9],[9,10],[10,11],[11,12],
+    [9,13],[13,14],[14,15],[15,16],
+    [13,17],[17,18],[18,19],[19,20],
+    [0,17]
+];
+
+const FINGER_TIPS = [4, 8, 12, 16, 20];
+
+/* ── CANVAS / STATE ──────────────────────────────────── */
+const video     = document.querySelector('.input_video');
+const canvas    = document.getElementById('mainCanvas');
+const ctx       = canvas.getContext('2d', { alpha: true, desynchronized: true });
+
+let W = 0, H = 0;
+let currentHands = [];
+let lastPinchState = [false, false];
+
+// FPS tracking
+let fpsFrames = 0, fpsLast = performance.now(), displayFps = 0;
+
+// UI refs
+const uiHands   = document.getElementById('ui-hands');
+const uiFps     = document.getElementById('ui-fps');
+const uiGesture = document.getElementById('ui-gesture');
+
+/* ── RESIZE ──────────────────────────────────────────── */
+function resize() {
+    W = canvas.width  = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ── HELPERS ─────────────────────────────────────────── */
+function lx(pt) { return pt.x * W; }
+function ly(pt) { return pt.y * H; }
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+/* ── DRAW HAND ───────────────────────────────────────── */
+function drawHand(lm) {
+    ctx.lineCap  = 'round';
+    ctx.lineJoin = 'round';
+
+    // 1. Skeleton connectors — single clean line, no glow/shadow
+    ctx.strokeStyle = JARVIS_DIM;
+    ctx.lineWidth   = JARVIS_LINE_W;
+    ctx.beginPath();
+    for (const [a, b] of HAND_CONNECTIONS) {
+        ctx.moveTo(lx(lm[a]), ly(lm[a]));
+        ctx.lineTo(lx(lm[b]), ly(lm[b]));
+    }
+    ctx.stroke();
+
+    // 2. All joints (small dots)
+    ctx.fillStyle = JARVIS_JOINT;
+    for (let i = 0; i < 21; i++) {
+        if (FINGER_TIPS.includes(i)) continue; // tips drawn separately
+        ctx.beginPath();
+        ctx.arc(lx(lm[i]), ly(lm[i]), JOINT_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // 3. Fingertips — slightly larger white dot
+    ctx.fillStyle = JARVIS_TIP;
+    for (const t of FINGER_TIPS) {
+        ctx.beginPath();
+        ctx.arc(lx(lm[t]), ly(lm[t]), TIP_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+    }
+}
+
+/* ── DRAW INTER-HAND LINES ───────────────────────────── */
+function drawInterHand(h1, h2) {
+    for (let i = 0; i < FINGER_TIPS.length; i++) {
+        const a = lm => ({ x: lx(lm[FINGER_TIPS[i]]), y: ly(lm[FINGER_TIPS[i]]) });
+        const p1 = a(h1), p2 = a(h2);
+        const d  = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+
+        // Opacity fades as fingers spread further apart (max visible range ~350px)
+        const alpha = Math.max(0, 1 - d / 350);
+        if (alpha < 0.02) continue;
+
+        ctx.strokeStyle = `rgba(0, 207, 255, ${(alpha * 0.6).toFixed(2)})`;
+        ctx.lineWidth   = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+    }
+}
+
+/* ── GESTURE DETECTION ───────────────────────────────── */
+function detectGestures() {
+    currentHands.forEach((hand, idx) => {
+        const th = hand[4], idx8 = hand[8];
+        const d  = dist(th, idx8);
+        const pinching = d < 0.05;
+
+        if (pinching && !lastPinchState[idx]) {
+            uiGesture.innerText = 'PINCH';
+        }
+        lastPinchState[idx] = pinching;
+    });
+
+    const h = currentHands[0];
+    if (h && !lastPinchState.includes(true)) {
+        const spread = dist(h[8], h[20]);
+        uiGesture.innerText = spread > 0.17 ? 'Open' : 'Fist';
+    }
+}
+
+/* ── RENDER LOOP ─────────────────────────────────────── */
+function renderLoop(ts) {
+    requestAnimationFrame(renderLoop);
+
+    // FPS
+    fpsFrames++;
+    if (ts - fpsLast >= 1000) {
+        displayFps = fpsFrames;
+        uiFps.innerText = fpsFrames;
+        fpsFrames = 0;
+        fpsLast = ts;
+    }
+
+    // Clear canvas each frame — no trails, no ghosting, max perf
+    ctx.clearRect(0, 0, W, H);
+
+    if (currentHands.length === 0) return;
+
+    uiHands.innerText = currentHands.length;
+
+    // Draw each hand
+    for (const hand of currentHands) drawHand(hand);
+
+    // Inter-hand connection lines (two hands only)
+    if (currentHands.length >= 2) {
+        drawInterHand(currentHands[0], currentHands[1]);
+    }
+
+    detectGestures();
+}
+
+/* ── MEDIAPIPE INIT ──────────────────────────────────── */
+function initMediaPipe() {
+    const hands = new Hands({
+        locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+    });
+
+    hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 0,          // Lite model — fastest, lowest RAM
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.55
+    });
+
+    hands.onResults(results => {
+        currentHands = results.multiHandLandmarks || [];
+        uiHands.innerText = currentHands.length;
+        if (currentHands.length === 0) uiGesture.innerText = '—';
+    });
+
+    const camera = new Camera(video, {
+        onFrame: async () => { await hands.send({ image: video }); },
+        width: 640,   // half-res input → big perf gain on low-end
+        height: 480,
+        facingMode: 'user'
+    });
+
+    camera.start();
+}
+
+/* ── BOOT ────────────────────────────────────────────── */
+document.getElementById('startBtn').addEventListener('click', () => {
+    document.getElementById('startOverlay').classList.add('hidden');
+    document.getElementById('hud').classList.remove('hidden');
+    initMediaPipe();
+    requestAnimationFrame(renderLoop);
+});
+</script>
+</body>
+</html>
